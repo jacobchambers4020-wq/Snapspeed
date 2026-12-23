@@ -35,8 +35,8 @@ function primeSpeech(){if(!$('auto-read').checked||!('speechSynthesis'in window)
 const sampleText='Bonjour ! Nous vous souhaitons une merveilleuse journée.';
 const sampleTranslations={en:'Hello! We wish you a wonderful day.',es:'¡Hola! Te deseamos un día maravilloso.',fr:sampleText,de:'Hallo! Wir wünschen Ihnen einen wunderschönen Tag.',it:'Ciao! Ti auguriamo una splendida giornata.',pt:'Olá! Desejamos a você um dia maravilhoso.',ja:'こんにちは！素晴らしい一日をお過ごしください。',ko:'안녕하세요! 멋진 하루 보내세요.',ar:'مرحبًا! نتمنى لك يومًا رائعًا.', 'zh-CN':'你好！祝你度过美好的一天。','zh-TW':'你好！祝你度過美好的一天。',hi:'नमस्ते! हम आपके लिए एक शानदार दिन की कामना करते हैं।',ru:'Здравствуйте! Желаем вам прекрасного дня.'};
 function status(id,msg,error=false){$(id).textContent=msg;$(id).classList.toggle('error',error);}
-function updateCount(){$('count').textContent=$('original').value.length+' characters';updateDetection();}
-function invalidateTranslation(){translationJob++;$('translate').disabled=false;$('translate').textContent='Translate';$('translated-pane').hidden=true;$('translated').value='';status('translate-status','');}
+function updateCount(){$('count').textContent=$('original').value.length+' characters';updateDetection();renderParts('original');}
+function invalidateTranslation(){translationJob++;$('translate').disabled=false;$('translate').textContent='Translate';$('translated-pane').hidden=true;$('translated').value='';renderParts('translated');status('translate-status','');}
 function clearPhoto(){if(photoUrl)URL.revokeObjectURL(photoUrl);photoUrl=null;currentFile=null;$('photo').removeAttribute('src');$('photo').hidden=true;$('preview').classList.remove('has-photo');$('rescan').hidden=true;}
 function busy(on){ocrRunning=on;for(const id of ['camera','upload','rescan','sample','clear','source','live','prepare-ocr'])$(id).disabled=on;$('progress').hidden=!on;}
 function loadOCR(){if(window.Tesseract)return Promise.resolve(window.Tesseract);if(tesseractPromise)return tesseractPromise;tesseractPromise=new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';script.onload=()=>window.Tesseract?resolve(window.Tesseract):reject(new Error('OCR script unavailable'));script.onerror=()=>reject(new Error('OCR download failed'));document.head.append(script);}).catch(e=>{tesseractPromise=null;throw e;});return tesseractPromise;}
@@ -61,6 +61,7 @@ $('rescan').onclick=()=>{primeSpeech();scan(currentFile);};
 $('sample').onclick=()=>{clearPhoto();stopSpeech();$('source').value='auto';$('target').value='en';$('original').value=sampleText;updateCount();invalidateTranslation();status('scan-status','Sample French text loaded. Try reading or translating it.');refreshVoices();autoRead('original');};
 $('clear').onclick=()=>{stopSpeech();clearPhoto();$('original').value='';updateCount();invalidateTranslation();status('scan-status','Auto-detect scans English, Spanish and French; choose another language when needed.');};
 $('original').addEventListener('input',()=>{updateCount();invalidateTranslation();});
+$('translated').addEventListener('input',()=>renderParts('translated'));
 $('source').onchange=()=>{updateDetection();invalidateTranslation();if(currentFile)status('scan-status','Language changed. Tap Scan again to recognize with the new language.');refreshVoices();};
 $('target').onchange=()=>{invalidateTranslation();refreshVoices();};
 function splitBytes(text){const encoder=new TextEncoder();let out=[],chunk='';for(const c of text){if(encoder.encode(chunk+c).length>430){let i=Math.max(chunk.lastIndexOf(' '),chunk.lastIndexOf('\n'));if(i>chunk.length/2){out.push(chunk.slice(0,i));chunk=chunk.slice(i+1)+c;}else{out.push(chunk);chunk=c;}}else chunk+=c;}if(chunk)out.push(chunk);return out;}
@@ -86,7 +87,7 @@ if(Number(data.responseStatus)!==200||!data.responseData?.translatedText)throw E
 results.push(decodeEntities(data.responseData.translatedText));
 }result=results.join(' ');}
 if(job!==translationJob)return;
-$('translated').value=result;$('translated-pane').hidden=false;status('translate-status',src===tgt?'Both languages are the same.':'Translation ready.');selectedSpeech='translated';refreshVoices();autoRead('translated');
+$('translated').value=result;renderParts('translated');$('translated-pane').hidden=false;status('translate-status',src===tgt?'Both languages are the same.':'Translation ready.');selectedSpeech='translated';refreshVoices();autoRead('translated');
 }catch(e){if(job===translationJob)status('translate-status','Translation unavailable. Check your connection or try another language later. You can still read the original.',true);}
 finally{if(job===translationJob){$('translate').disabled=false;$('translate').textContent='Translate';}}
 };
@@ -94,6 +95,8 @@ function readVoices(){if(!('speechSynthesis'in window))return;voices=window.spee
 function refreshVoices(){const code=language(selectedSpeech==='translated'?$('target').value:effectiveSource())[3].split('-')[0];const old=$('voice').value;$('voice').replaceChildren(new Option('Default device voice',''));for(const v of voices.filter(v=>v.lang.split('-')[0]===code))$('voice').add(new Option(v.name+' ('+v.lang+')',v.voiceURI));if([...$('voice').options].some(x=>x.value===old))$('voice').value=old;}
 // Short utterances help mobile speech engines handle long passages.
 let speechCheckpoint=null, speechTimer=null;
+const partsCache={original:{raw:null,parts:[]},translated:{raw:null,parts:[]}};
+let activePart=null;
 function spokenText(text){
 return text.replace(/(?:[+\-−$€£¥₹]\s*)?\p{N}+(?:[.,:/\u066B\u066C-]\p{N}+)*(?:\s*[%‰])?/gu,' ').replace(/\s+/gu,' ').trim();
 }
@@ -110,47 +113,92 @@ const chunk=chars.slice(start,end).join('').trim();if(chunk)chunks.push(chunk);s
 }
 return chunks;
 }
+// Preserve displayed sentence/line boundaries; each button is short enough for mobile speech.
+function readingParts(raw){
+ const result=[];
+ for(const line of raw.split(/\r?\n/u)){
+  const trimmed=line.trim();if(!trimmed)continue;
+  const sentences=typeof Intl.Segmenter==='function'?Array.from(new Intl.Segmenter(undefined,{granularity:'sentence'}).segment(trimmed),item=>item.segment):[trimmed];
+  // Keep punctuation-only text and numeric-only text visible, even when not spoken.
+  for(const sentence of sentences)for(const part of splitSpeech(sentence.trim()))if(part)result.push(part);
+ }
+ return result.length?result:(raw.trim()?[raw.trim()]:[]);
+}
+function renderParts(which){
+ const raw=$(which).value.trim(),cache=partsCache[which];
+ if(cache.raw===raw)return;
+ cache.raw=raw;cache.parts=readingParts(raw);
+ const container=$(which+'-parts');container.replaceChildren();
+ $(which+'-tap-panel').hidden=!cache.parts.length;
+ status(which+'-tap-status','');
+ if(activePart?.which===which)activePart=null;
+ for(const [index,part] of cache.parts.entries()){
+  const button=document.createElement('button');button.type='button';button.className='tap-part';
+  button.dataset.index=String(index);button.setAttribute('aria-label','Read section '+(index+1)+': '+part);
+  const icon=document.createElement('span');icon.className='part-play';icon.setAttribute('aria-hidden','true');icon.textContent='▶';
+  const words=document.createElement('span');words.className='part-text';words.textContent=part;
+  button.append(icon,words);button.onclick=()=>play(which,false,index);
+  container.append(button);
+ }
+}
+function selectPart(which,index,raw){
+ if(partsCache[which].raw!==raw)return;
+ if(activePart){const previous=$(activePart.which+'-parts').children[activePart.index];if(previous){previous.classList.remove('current');previous.removeAttribute('aria-current');}if(activePart.which!==which)status(activePart.which+'-tap-status','');}
+ activePart={which,index};
+ const selected=$(which+'-parts').children[index];
+ if(selected){selected.classList.add('current');selected.setAttribute('aria-current','true');}
+ status(which+'-tap-status','Selected section '+(index+1)+' of '+partsCache[which].parts.length+'.');
+}
+function partFeedback(message,error=false){
+ if(activePart)status(activePart.which+'-tap-status',message,error);
+}
 function clearSpeechTimer(){clearTimeout(speechTimer);speechTimer=null;}
 function resetPlayer(message,error=false){clearSpeechTimer();speaking=null;paused=false;$('pause').disabled=true;$('stop').disabled=true;$('pause').textContent='Pause';status('speech-status',message,error);}
 function cancelCurrentSpeech(){resetPlayer('Ready when you are');if('speechSynthesis'in window){window.speechSynthesis.cancel();if(window.speechSynthesis.paused)window.speechSynthesis.resume();}}
-function stopSpeech(){speechCheckpoint=null;cancelCurrentSpeech();}
+function stopSpeech(){speechCheckpoint=null;cancelCurrentSpeech();partFeedback('Tap any section to listen.');}
 function interrupted(session,utterance,message){
 if(speaking!==utterance||speechCheckpoint!==session)return;
-resetPlayer(message,true);window.speechSynthesis.cancel();$('stop').disabled=false;
+resetPlayer(message,true);partFeedback('Playback stopped. Tap the highlighted section again, or choose another section.',true);window.speechSynthesis.cancel();$('stop').disabled=false;
 }
 function readPart(session,automatic=false){
 if(speechCheckpoint!==session)return;
-if(session.index>=session.chunks.length){speechCheckpoint=null;resetPlayer('Finished reading');return;}
+if(session.index>=session.chunks.length){speechCheckpoint=null;resetPlayer('Finished reading');partFeedback('Finished reading. Tap any section to hear it again.');return;}
 const part=session.chunks[session.index],offset=session.offset;
+selectPart(session.which,session.partIndices[session.index],session.raw);
 const utterance=new SpeechSynthesisUtterance(part.slice(offset));utterance.lang=session.code;utterance.rate=Number($('speed').value);
 const v=voices.find(v=>v.voiceURI===$('voice').value);
 if(v)utterance.voice=v;else{const exact=voices.find(v=>v.lang===session.code)||voices.find(v=>v.lang.split('-')[0]===session.code.split('-')[0]);if(exact)utterance.voice=exact;}
 speaking=utterance;paused=false;$('stop').disabled=false;$('pause').disabled=true;$('pause').textContent='Pause';
 status('speech-status','Starting audio…');
 let began=false;
-const resumeMessage='Reading interrupted. Tap Read '+(session.which==='original'?'original':'translation')+' to resume.';
-const armTimer=ms=>{clearSpeechTimer();speechTimer=setTimeout(()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap Read to resume.':'Audio did not start. Tap Read to resume.')),ms);};
+const resumeMessage='Reading interrupted. Tap a highlighted text section to resume.';
+const armTimer=ms=>{clearSpeechTimer();speechTimer=setTimeout(()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap a text section to listen.':'Audio did not start. Tap a text section to listen.')),ms);};
 const armWatchdog=()=>armTimer(Math.max(30000,utterance.text.length*350/utterance.rate+10000));
-utterance.onstart=()=>{if(speaking!==utterance||speechCheckpoint!==session)return;began=true;$('pause').disabled=false;status('speech-status','Reading '+(session.which==='original'?'original text':'translation')+' · '+(session.index+1)+' of '+session.chunks.length);armWatchdog();};
+utterance.onstart=()=>{if(speaking!==utterance||speechCheckpoint!==session)return;began=true;$('pause').disabled=false;status('speech-status','Reading '+(session.which==='original'?'original text':'translation')+' · section '+(session.partIndices[session.index]+1)+' of '+session.totalParts);partFeedback('Reading section '+(session.partIndices[session.index]+1)+' of '+session.totalParts+'…');armWatchdog();};
 utterance.onboundary=e=>{if(speaking!==utterance||speechCheckpoint!==session)return;if(Number.isInteger(e.charIndex)&&e.charIndex>=0&&e.charIndex<utterance.text.length)session.offset=Math.max(session.offset,offset+e.charIndex);if(!paused)armWatchdog();};
 utterance.onpause=()=>{if(speaking===utterance){paused=true;clearSpeechTimer();}};
 utterance.onresume=()=>{if(speaking===utterance){paused=false;armWatchdog();}};
 utterance.onend=()=>{if(speaking!==utterance||speechCheckpoint!==session)return;clearSpeechTimer();session.index++;session.offset=0;readPart(session);};
-utterance.onerror=()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap Read to resume.':resumeMessage));
+utterance.onerror=()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap a text section to listen.':resumeMessage));
 armTimer(10000);
 try{window.speechSynthesis.speak(utterance);}catch{interrupted(session,utterance,resumeMessage);}
 }
-function play(which,automatic=false){
+function play(which,automatic=false,partIndex=null){
 if(!('speechSynthesis'in window)){status('speech-status','Speech is unavailable here. Open SnapSpeak in Safari.',true);return;}
-const raw=$(which).value.trim(),text=spokenText(raw);
+const raw=$(which).value.trim();renderParts(which);const parts=partsCache[which].parts,text=spokenText(raw);
 if(!text){stopSpeech();status('speech-status',raw?'No words to read. Numbers are skipped.':'Enter or scan text first.',true);return;}
 if(which==='original'&&!effectiveSource()){status('speech-status','Select the text language before reading.',true);return;}
 const code=language(which==='original'?effectiveSource():$('target').value)[3];
 const checkpoint=speechCheckpoint;
-const resume=checkpoint&&checkpoint.which===which&&checkpoint.raw===raw&&checkpoint.code===code;
+const resume=partIndex===null&&checkpoint&&!checkpoint.onlyPart&&checkpoint.which===which&&checkpoint.raw===raw&&checkpoint.code===code;
 if(automatic)stopSpeech();else cancelCurrentSpeech();
 selectedSpeech=which;refreshVoices();
-speechCheckpoint=!automatic&&resume?checkpoint:{which,raw,code,chunks:splitSpeech(text),index:0,offset:0};
+const onlyPart=partIndex!==null&&!$('continue-'+which).checked;
+const start=partIndex??0,end=onlyPart?start+1:parts.length;
+const units=[];
+for(let i=start;i<end;i++)for(const chunk of splitSpeech(spokenText(parts[i]||'')))units.push({chunk,partIndex:i});
+if(!units.length){stopSpeech();if(partIndex!==null)selectPart(which,partIndex,raw);partFeedback('This section contains no words to read. Numbers are skipped.',true);return;}
+speechCheckpoint=!automatic&&resume?checkpoint:{which,raw,code,chunks:units.map(u=>u.chunk),partIndices:units.map(u=>u.partIndex),totalParts:parts.length,index:0,offset:0,onlyPart};
 readPart(speechCheckpoint,automatic);
 }
 $('listen-original').onclick=()=>play('original');$('listen-translated').onclick=()=>play('translated');$('stop').onclick=stopSpeech;
