@@ -70,23 +70,68 @@ finally{if(job===translationJob){$('translate').disabled=false;$('translate').te
 };
 function readVoices(){if(!('speechSynthesis'in window))return;voices=window.speechSynthesis.getVoices();refreshVoices();}
 function refreshVoices(){const code=language($(selectedSpeech==='translated'?'target':'source').value)[3].split('-')[0];const old=$('voice').value;$('voice').replaceChildren(new Option('Default device voice',''));for(const v of voices.filter(v=>v.lang.split('-')[0]===code))$('voice').add(new Option(v.name+' ('+v.lang+')',v.voiceURI));if([...$('voice').options].some(x=>x.value===old))$('voice').value=old;}
-function resetPlayer(message){speaking=null;paused=false;$('pause').disabled=true;$('stop').disabled=true;$('pause').textContent='Pause';status('speech-status',message);}
-function stopSpeech(){if('speechSynthesis'in window){speaking=null;window.speechSynthesis.cancel();}resetPlayer('Ready when you are');}
+// Short utterances help mobile speech engines handle long passages.
+let speechCheckpoint=null, speechTimer=null;
+function spokenText(text){
+return text.replace(/(?:[+\-−$€£¥₹]\s*)?\p{N}+(?:[.,:/\u066B\u066C-]\p{N}+)*(?:\s*[%‰])?/gu,' ').replace(/\s+/gu,' ').trim();
+}
+function splitSpeech(text){
+const chars=Array.from(text), chunks=[];let start=0;
+while(start<chars.length){
+let end=Math.min(start+90,chars.length);
+if(end<chars.length){
+let sentence=-1,word=-1;
+for(let i=start+35;i<end;i++){if(/[.!?。！？؛؟]/u.test(chars[i]))sentence=i+1;if(/\s/u.test(chars[i]))word=i+1;}
+if(sentence>start)end=sentence;else if(word>start)end=word;
+}
+const chunk=chars.slice(start,end).join('').trim();if(chunk)chunks.push(chunk);start=end;
+}
+return chunks;
+}
+function clearSpeechTimer(){clearTimeout(speechTimer);speechTimer=null;}
+function resetPlayer(message,error=false){clearSpeechTimer();speaking=null;paused=false;$('pause').disabled=true;$('stop').disabled=true;$('pause').textContent='Pause';status('speech-status',message,error);}
+function cancelCurrentSpeech(){resetPlayer('Ready when you are');if('speechSynthesis'in window){window.speechSynthesis.cancel();if(window.speechSynthesis.paused)window.speechSynthesis.resume();}}
+function stopSpeech(){speechCheckpoint=null;cancelCurrentSpeech();}
+function interrupted(session,utterance,message){
+if(speaking!==utterance||speechCheckpoint!==session)return;
+resetPlayer(message,true);window.speechSynthesis.cancel();$('stop').disabled=false;
+}
+function readPart(session,automatic=false){
+if(speechCheckpoint!==session)return;
+if(session.index>=session.chunks.length){speechCheckpoint=null;resetPlayer('Finished reading');return;}
+const part=session.chunks[session.index],offset=session.offset;
+const utterance=new SpeechSynthesisUtterance(part.slice(offset));utterance.lang=session.code;utterance.rate=Number($('speed').value);
+const v=voices.find(v=>v.voiceURI===$('voice').value);
+if(v)utterance.voice=v;else{const exact=voices.find(v=>v.lang===session.code)||voices.find(v=>v.lang.split('-')[0]===session.code.split('-')[0]);if(exact)utterance.voice=exact;}
+speaking=utterance;paused=false;$('stop').disabled=false;$('pause').disabled=true;$('pause').textContent='Pause';
+status('speech-status','Starting audio…');
+let began=false;
+const resumeMessage='Reading interrupted. Tap Read '+(session.which==='original'?'original':'translation')+' to resume.';
+const armTimer=ms=>{clearSpeechTimer();speechTimer=setTimeout(()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap Read to resume.':'Audio did not start. Tap Read to resume.')),ms);};
+const armWatchdog=()=>armTimer(Math.max(30000,utterance.text.length*350/utterance.rate+10000));
+utterance.onstart=()=>{if(speaking!==utterance||speechCheckpoint!==session)return;began=true;$('pause').disabled=false;status('speech-status','Reading '+(session.which==='original'?'original text':'translation')+' · '+(session.index+1)+' of '+session.chunks.length);armWatchdog();};
+utterance.onboundary=e=>{if(speaking!==utterance||speechCheckpoint!==session)return;if(Number.isInteger(e.charIndex)&&e.charIndex>=0&&e.charIndex<utterance.text.length)session.offset=Math.max(session.offset,offset+e.charIndex);if(!paused)armWatchdog();};
+utterance.onpause=()=>{if(speaking===utterance){paused=true;clearSpeechTimer();}};
+utterance.onresume=()=>{if(speaking===utterance){paused=false;armWatchdog();}};
+utterance.onend=()=>{if(speaking!==utterance||speechCheckpoint!==session)return;clearSpeechTimer();session.index++;session.offset=0;readPart(session);};
+utterance.onerror=()=>interrupted(session,utterance,began?resumeMessage:(automatic?'Automatic playback may be blocked. Tap Read to resume.':resumeMessage));
+armTimer(10000);
+try{window.speechSynthesis.speak(utterance);}catch{interrupted(session,utterance,resumeMessage);}
+}
 function play(which,automatic=false){
 if(!('speechSynthesis'in window)){status('speech-status','Speech is unavailable here. Open SnapSpeak in Safari.',true);return;}
-const text=$(which).value.trim();if(!text){status('speech-status','Enter or scan text first.',true);return;}
-stopSpeech();selectedSpeech=which;refreshVoices();
-const code=language($(which==='original'?'source':'target').value)[3];const utterance=new SpeechSynthesisUtterance(text);utterance.lang=code;utterance.rate=Number($('speed').value);
-const v=voices.find(v=>v.voiceURI===$('voice').value);if(v)utterance.voice=v;else{const exact=voices.find(v=>v.lang===code)||voices.find(v=>v.lang.split('-')[0]===code.split('-')[0]);if(exact)utterance.voice=exact;}
-speaking=utterance;$('stop').disabled=false;$('pause').disabled=false;status('speech-status','Starting audio…');
-let began=false;
-utterance.onstart=()=>{if(speaking===utterance){began=true;status('speech-status','Reading '+(which==='original'?'original text':'translation')+'…');}};
-setTimeout(()=>{if(speaking===utterance&&!began){stopSpeech();status('speech-status',automatic?'Automatic playback may be blocked. Tap Read '+(which==='original'?'original':'translation')+' to listen.':'Audio did not start. Try again or check your device voices.',true);}},6000);
-
-utterance.onend=()=>{if(speaking===utterance)resetPlayer('Finished reading');};utterance.onerror=()=>{if(speaking===utterance){resetPlayer(automatic?'Automatic playback may be blocked. Tap Read '+(which==='original'?'original':'translation')+' to listen.':'Could not play audio. Check device voices and try Safari.');}};
-window.speechSynthesis.speak(utterance);
+const raw=$(which).value.trim(),text=spokenText(raw);
+if(!text){stopSpeech();status('speech-status',raw?'No words to read. Numbers are skipped.':'Enter or scan text first.',true);return;}
+const code=language($(which==='original'?'source':'target').value)[3];
+const checkpoint=speechCheckpoint;
+const resume=checkpoint&&checkpoint.which===which&&checkpoint.raw===raw&&checkpoint.code===code;
+if(automatic)stopSpeech();else cancelCurrentSpeech();
+selectedSpeech=which;refreshVoices();
+speechCheckpoint=!automatic&&resume?checkpoint:{which,raw,code,chunks:splitSpeech(text),index:0,offset:0};
+readPart(speechCheckpoint,automatic);
 }
-$('listen-original').onclick=()=>play('original');$('listen-translated').onclick=()=>play('translated');$('stop').onclick=stopSpeech;$('pause').onclick=()=>{if(!speaking)return;if(paused){window.speechSynthesis.resume();paused=false;$('pause').textContent='Pause';status('speech-status','Reading aloud…');}else{window.speechSynthesis.pause();paused=true;$('pause').textContent='Resume';status('speech-status','Paused');}};
+$('listen-original').onclick=()=>play('original');$('listen-translated').onclick=()=>play('translated');$('stop').onclick=stopSpeech;
+$('pause').onclick=()=>{if(!speaking)return;if(paused){window.speechSynthesis.resume();paused=false;$('pause').textContent='Pause';status('speech-status','Reading aloud…');}else{window.speechSynthesis.pause();paused=true;clearSpeechTimer();$('pause').textContent='Resume';status('speech-status','Paused');}};
 $('speed').oninput=()=>{$('speed-value').value=Number($('speed').value)+'×';if(speaking)status('speech-status','New speed applies the next time you tap Read.');};
 $('voice').onchange=()=>{if(speaking)status('speech-status','New voice applies the next time you tap Read.');};
 if('speechSynthesis'in window){readVoices();window.speechSynthesis.onvoiceschanged=readVoices;}else status('speech-status','Speech is unavailable in this browser.',true);
